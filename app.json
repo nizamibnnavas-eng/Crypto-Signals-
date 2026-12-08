@@ -5,7 +5,12 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "android": {
-      "package": "com.yourname.cryptosignals"
+      "package": "com.nizam.cryptosignals"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "YOUR_PROJECT_ID"
+      }
     }
   }
 }
