@@ -2,6 +2,7 @@
   "expo": {
     "name": "Crypto Signals",
     "slug": "crypto-signals",
+    "owner": "kpnissams-team",
     "version": "1.0.0",
     "orientation": "portrait",
     "android": {
