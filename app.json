@@ -8,6 +8,16 @@
     "android": {
       "package": "com.nizam.cryptosignals"
     },
+    "plugins": [
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "kotlinVersion": "1.9.25"
+          }
+        }
+      ]
+    ],
     "extra": {
       "eas": {
         "projectId": "fadd72ac-f43c-4093-9666-7e7ed7a10a47"
