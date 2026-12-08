@@ -407,7 +407,7 @@ export default function App() {
     <SafeAreaProvider>
       <SafeAreaView style={s.app}>
         <View style={s.header}>
-          <Image source={require('./assets/logo.png')} style={s.logo} />
+          <Image source={require('./logo.png')} style={s.logo} />
           <Text style={s.appName}>Crypto Signals</Text>
         </View>
         {tab === 'Signals' ? <Signals /> : <News key={tab} expertsOnly={tab === 'Expert views'} />}
