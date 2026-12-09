@@ -5,16 +5,16 @@
     "owner": "kpnissams-team",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./icon.png",
+    "icon": "./logo.png",
     "splash": {
-      "image": "./splash-icon.png",
+      "image": "./logo.png",
       "resizeMode": "contain",
       "backgroundColor": "#17365d"
     },
     "android": {
       "package": "com.nizam.cryptosignals",
       "adaptiveIcon": {
-        "foregroundImage": "./adaptive-icon.png",
+        "foregroundImage": "./logo.png",
         "backgroundColor": "#17365d"
       }
     },
