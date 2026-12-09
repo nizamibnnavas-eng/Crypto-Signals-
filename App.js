@@ -1,6 +1,6 @@
 // Crypto signals (Expo / React Native, Android + iOS)
 // Educational tool: signals are not financial advice.
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   FlatList,
   Image,
@@ -29,7 +29,6 @@ const FRAME_CONFIG = {
 
 const clamp = (x, min, max) => Math.max(min, Math.min(max, x));
 
-// Pre-computes EMA series in O(n)
 function calcEmaSeries(values, period) {
   const k = 2 / (period + 1);
   const out = new Array(values.length);
@@ -40,7 +39,6 @@ function calcEmaSeries(values, period) {
   return out;
 }
 
-// Pre-computes Wilder-smoothed RSI series in O(n)
 function calcRsiSeries(values, period = 14) {
   const out = new Array(values.length).fill(50);
   let up = 0;
@@ -55,7 +53,6 @@ function calcRsiSeries(values, period = 14) {
   return out;
 }
 
-// Pre-computes all indicator arrays once so backtesting avoids array slicing
 function precomputeIndicators(closes, volumes) {
   const n = closes.length;
   const ema9 = calcEmaSeries(closes, 9);
@@ -95,7 +92,6 @@ function precomputeIndicators(closes, volumes) {
   return { closes, volumes, ema9, ema21, hist, rsiArr, sma20, sd20, avgVol20 };
 }
 
-// Evaluates signal direction and 1-10 strength at candle index `i` in O(1)
 function evaluateAt(i, ind) {
   const price = ind.closes[i];
   const zScore = (price - ind.sma20[i]) / ind.sd20[i];
@@ -149,17 +145,18 @@ function evaluateAt(i, ind) {
   };
 }
 
-// Fast backtest over all pre-computed historical candles
+// Backtests strictly on closed candles (up to length - 2)
 function computeProbability(ind, currentDir, currentStrength, config) {
   const { horizon, warmup } = config;
+  const closedEnd = ind.closes.length - 1;
   if (currentDir === 0) {
-    return { probability: null, samples: 0, horizon, totalCandles: ind.closes.length };
+    return { probability: null, samples: 0, horizon, totalCandles: closedEnd };
   }
 
-  const fee = 0.002; // 0.1% entry + 0.1% exit
+  const fee = 0.002;
   const matches = [];
 
-  for (let i = warmup; i < ind.closes.length - horizon; i++) {
+  for (let i = warmup; i < closedEnd - horizon; i++) {
     const past = evaluateAt(i, ind);
     if (past.direction === currentDir) {
       const entry = ind.closes[i];
@@ -176,7 +173,7 @@ function computeProbability(ind, currentDir, currentStrength, config) {
   const pool = similar.length >= 12 ? similar : matches;
 
   if (!pool.length) {
-    return { probability: 50, samples: 0, horizon, totalCandles: ind.closes.length };
+    return { probability: 50, samples: 0, horizon, totalCandles: closedEnd };
   }
 
   const wins = pool.filter(m => m.win).length;
@@ -184,17 +181,17 @@ function computeProbability(ind, currentDir, currentStrength, config) {
     probability: Math.round((wins / pool.length) * 100),
     samples: pool.length,
     horizon,
-    totalCandles: ind.closes.length,
+    totalCandles: closedEnd,
   };
 }
 
-// Paginated kline fetcher to support >1000 candles on 15m and 1h timeframes
-async function fetchCandles(symbol, interval, totalNeeded) {
+// Keeps the currently open live candle as the final element
+async function fetchCandlesWithLive(symbol, interval, totalNeeded) {
   let all = [];
   let endTime;
 
-  while (all.length < totalNeeded) {
-    const batchSize = Math.min(1000, totalNeeded - all.length);
+  while (all.length < totalNeeded + 1) {
+    const batchSize = Math.min(1000, totalNeeded + 1 - all.length);
     const url =
       `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${batchSize}` +
       (endTime ? `&endTime=${endTime}` : '');
@@ -208,8 +205,7 @@ async function fetchCandles(symbol, interval, totalNeeded) {
     endTime = rows[0][0] - 1;
   }
 
-  // Drop the currently open candle
-  return all.slice(0, -1);
+  return all;
 }
 
 const colour = n => (n > 0.15 ? '#0a7d55' : n < -0.15 ? '#c0362c' : '#667085');
@@ -253,57 +249,134 @@ function Signals() {
   const [coin, setCoin] = useState(COINS[0]);
   const [frame, setFrame] = useState('1h');
   const [data, setData] = useState(null);
+  const [ticker, setTicker] = useState(null);
+  const [updatedAt, setUpdatedAt] = useState('');
   const [error, setError] = useState('');
+
+  // 1. Fast 3-second real-time spot price & 24h change feed
+  useEffect(() => {
+    let live = true;
+    setTicker(null);
+
+    const pollTicker = async () => {
+      try {
+        const res = await fetch(
+          `https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${coin}`
+        );
+        if (!res.ok) return;
+        const json = await res.json();
+        if (live) {
+          setTicker({
+            price: Number(json.lastPrice),
+            changePct: Number(json.priceChangePercent),
+          });
+          setUpdatedAt(new Date().toLocaleTimeString());
+        }
+      } catch {
+        // Ignore transient ticker drops
+      }
+    };
+
+    pollTicker();
+    const fastTimer = setInterval(pollTicker, 3000);
+    return () => {
+      live = false;
+      clearInterval(fastTimer);
+    };
+  }, [coin]);
+
+  // 2. Candle & signal evaluation (refreshes every 10s + on manual tap)
+  const loadSignals = useCallback(async (isMounted = () => true) => {
+    const cfg = FRAME_CONFIG[frame];
+    try {
+      const rows = await fetchCandlesWithLive(coin, frame, cfg.candles);
+      const closes = rows.map(k => Number(k[4]));
+      const volumes = rows.map(k => Number(k[5]));
+
+      if (isMounted()) {
+        const ind = precomputeIndicators(closes, volumes);
+        const current = evaluateAt(closes.length - 1, ind);
+        const stats = computeProbability(ind, current.direction, current.strength, cfg);
+        setData({ ...current, ...stats });
+        setUpdatedAt(new Date().toLocaleTimeString());
+        setError('');
+      }
+    } catch {
+      if (isMounted()) {
+        setError('Prices could not load. Check your connection.');
+      }
+    }
+  }, [coin, frame]);
 
   useEffect(() => {
     let live = true;
     setData(null);
     setError('');
-    const cfg = FRAME_CONFIG[frame];
-
-    const load = async () => {
-      try {
-        const closed = await fetchCandles(coin, frame, cfg.candles);
-        const closes = closed.map(k => Number(k[4]));
-        const volumes = closed.map(k => Number(k[5]));
-
-        if (live) {
-          const ind = precomputeIndicators(closes, volumes);
-          const current = evaluateAt(closes.length - 1, ind);
-          const stats = computeProbability(ind, current.direction, current.strength, cfg);
-          setData({ ...current, ...stats });
-          setError('');
-        }
-      } catch {
-        if (live) {
-          setData(null);
-          setError('Prices could not load. Check your connection.');
-        }
-      }
-    };
-
-    load();
-    const timer = setInterval(load, 30000);
+    loadSignals(() => live);
+    const timer = setInterval(() => loadSignals(() => live), 10000);
     return () => {
       live = false;
       clearInterval(timer);
     };
-  }, [coin, frame]);
+  }, [loadSignals]);
+
+  const livePrice = ticker?.price ?? data?.price;
+  const changePct = ticker?.changePct;
 
   return (
     <ScrollView style={s.page} contentContainerStyle={s.pageContent}>
       <Chips items={COINS} value={coin} onPick={setCoin} />
       <Chips items={FRAMES} value={frame} onPick={setFrame} />
 
+      <View style={s.liveBar}>
+        <View style={s.liveBadge}>
+          <View style={s.liveDot} />
+          <Text style={s.liveText}>LIVE MARKET {updatedAt ? `• ${updatedAt}` : ''}</Text>
+        </View>
+        <Pressable onPress={() => loadSignals()} style={s.refreshBtn}>
+          <Text style={s.refreshText}>↻ Refresh</Text>
+        </Pressable>
+      </View>
+
+      {livePrice !== undefined && (
+        <View style={[s.card, { paddingVertical: 12 }]}>
+          <View style={s.priceRow}>
+            <View>
+              <Text style={s.priceLabel}>{coin.replace('USDT', ' / USDT')} Live Price</Text>
+              <Text style={s.livePrice}>
+                ${livePrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              </Text>
+            </View>
+            {changePct !== undefined && (
+              <View
+                style={[
+                  s.changePill,
+                  { backgroundColor: changePct >= 0 ? '#dcfce7' : '#fee2e2' },
+                ]}
+              >
+                <Text
+                  style={[
+                    s.changeText,
+                    { color: changePct >= 0 ? '#0a7d55' : '#c0362c' },
+                  ]}
+                >
+                  {changePct >= 0 ? '+' : ''}
+                  {changePct.toFixed(2)}% (24h)
+                </Text>
+              </View>
+            )}
+          </View>
+        </View>
+      )}
+
       {!data ? (
         <Text style={s.status}>
-          {error || `Fetching ${FRAME_CONFIG[frame].candles} candles & running backtest…`}
+          {error || `Fetching ${FRAME_CONFIG[frame].candles} live candles…`}
         </Text>
       ) : (
         <>
           <View style={s.card}>
             <Text style={[s.signal, { color: colour(data.raw) }]}>{data.action}</Text>
-            <Text style={s.price}>Last close: ${data.price.toLocaleString()} USDT</Text>
 
             <StrengthMeter strength={data.strength} direction={data.direction} />
 
@@ -314,13 +387,13 @@ function Signals() {
               </Text>
               <Text style={s.probSub}>
                 {data.probability !== null
-                  ? `Tested across ${data.totalCandles.toLocaleString()} ${frame} candles (${data.samples} matching setups, ${data.horizon}-candle window, net of 0.2% fee)`
+                  ? `Tested across ${data.totalCandles.toLocaleString()} closed ${frame} candles (${data.samples} matching setups, ${data.horizon}-candle window, net of 0.2% fee)`
                   : 'Market momentum is mixed; wait for a clearer setup.'}
               </Text>
             </View>
           </View>
 
-          <Text style={s.sectionTitle}>Indicator Breakdown</Text>
+          <Text style={s.sectionTitle}>Live Indicator Breakdown ({frame})</Text>
           {data.factors.map(f => (
             <View key={f.name} style={s.line}>
               <Text style={s.factorName}>{f.name}</Text>
@@ -438,18 +511,38 @@ const s = StyleSheet.create({
   chipOn: { backgroundColor: '#17365d' },
   chipText: { color: '#fff', fontWeight: '600' },
   chipTextOff: { color: '#1e293b' },
+  liveBar: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 6,
+    paddingHorizontal: 4,
+  },
+  liveBadge: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#16a34a' },
+  liveText: { fontSize: 11, fontWeight: '700', color: '#15803d', letterSpacing: 0.4 },
+  refreshBtn: { paddingVertical: 4, paddingHorizontal: 10, borderRadius: 6, backgroundColor: '#e2e8f0' },
+  refreshText: { fontSize: 12, fontWeight: '600', color: '#1e293b' },
   status: { textAlign: 'center', marginTop: 40, color: '#64748b' },
   card: {
     backgroundColor: '#fff',
     borderRadius: 14,
     padding: 16,
-    marginTop: 12,
+    marginTop: 10,
     borderWidth: 1,
     borderColor: '#e2e8f0',
   },
-  signal: { fontSize: 34, fontWeight: '800' },
-  price: { color: '#475569', fontSize: 15, marginTop: 2 },
-  meterWrap: { marginTop: 16 },
+  priceRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  priceLabel: { fontSize: 12, fontWeight: '600', color: '#64748b' },
+  livePrice: { fontSize: 22, fontWeight: '800', color: '#0f172a', marginTop: 2 },
+  changePill: { paddingVertical: 4, paddingHorizontal: 10, borderRadius: 8 },
+  changeText: { fontSize: 13, fontWeight: '700' },
+  signal: { fontSize: 32, fontWeight: '800' },
+  meterWrap: { marginTop: 14 },
   meterHeader: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
   meterLabel: { fontSize: 13, fontWeight: '600', color: '#334155' },
   meterValue: { fontSize: 14, fontWeight: '700' },
