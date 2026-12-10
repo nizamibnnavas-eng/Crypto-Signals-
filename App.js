@@ -1,19 +1,32 @@
 // Crypto signals (Expo / React Native, Android + iOS)
-// Educational tool: signals are not financial advice.
+// Strategy: Trend-Aligned VWAP Reclaim + Derivatives Filter + ATR Risk Plan + Active Position Advisor
+// Educational tool only: signals are not financial advice.
+import * as Notifications from 'expo-notifications';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Image,
   Linking,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowAlert: true,
+    shouldPlaySound: true,
+    shouldSetBadge: false,
+  }),
+});
 
 const COINS = ['BTCUSDT', 'ETHUSDT'];
 const FRAMES = ['15m', '1h', '4h', '1d'];
@@ -23,10 +36,10 @@ const FEEDS = [
 ];
 
 const FRAME_CONFIG = {
-  '15m': { candles: 2500, horizon: 8, warmup: 60 },
-  '1h':  { candles: 1800, horizon: 6, warmup: 60 },
-  '4h':  { candles: 1000, horizon: 5, warmup: 60 },
-  '1d':  { candles: 900,  horizon: 3, warmup: 60 },
+  '15m': { candles: 2500, horizon: 8, warmup: 60, vwapWin: 32 },
+  '1h':  { candles: 1800, horizon: 6, warmup: 60, vwapWin: 24 },
+  '4h':  { candles: 1000, horizon: 5, warmup: 60, vwapWin: 18 },
+  '1d':  { candles: 900,  horizon: 3, warmup: 60, vwapWin: 14 },
 };
 
 const clamp = (x, min, max) => Math.max(min, Math.min(max, x));
@@ -41,94 +54,165 @@ function calcEmaSeries(values, period) {
   return out;
 }
 
-function calcRsiSeries(values, period = 14) {
-  const out = new Array(values.length).fill(50);
-  let up = 0;
-  let down = 0;
-  for (let i = 1; i < values.length; i++) {
-    const d = values[i] - values[i - 1];
-    const w = i <= period ? i : period;
-    up += (Math.max(d, 0) - up) / w;
-    down += (Math.max(-d, 0) - down) / w;
-    out[i] = up + down ? (100 * up) / (up + down) : 50;
+function calcAtrSeries(highs, lows, closes, period = 14) {
+  const n = closes.length;
+  const tr = new Array(n);
+  tr[0] = highs[0] - lows[0];
+  for (let i = 1; i < n; i++) {
+    tr[i] = Math.max(
+      highs[i] - lows[i],
+      Math.abs(highs[i] - closes[i - 1]),
+      Math.abs(lows[i] - closes[i - 1])
+    );
   }
-  return out;
+  return calcEmaSeries(tr, period);
 }
 
-function precomputeIndicators(closes, volumes) {
-  const n = closes.length;
-  const ema9 = calcEmaSeries(closes, 9);
+function precomputeSeries(rows, vwapWin) {
+  const n = rows.length;
+  const opens = new Array(n);
+  const highs = new Array(n);
+  const lows = new Array(n);
+  const closes = new Array(n);
+  const volumes = new Array(n);
+  const takerRatio = new Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const r = rows[i];
+    opens[i] = Number(r[1]);
+    highs[i] = Number(r[2]);
+    lows[i] = Number(r[3]);
+    closes[i] = Number(r[4]);
+    volumes[i] = Number(r[5]);
+    const takerBuyVol = Number(r[9]);
+    takerRatio[i] = volumes[i] > 0 ? takerBuyVol / volumes[i] : 0.5;
+  }
+
   const ema21 = calcEmaSeries(closes, 21);
-  const ema12 = calcEmaSeries(closes, 12);
-  const ema26 = calcEmaSeries(closes, 26);
+  const ema50 = calcEmaSeries(closes, 50);
+  const atr14 = calcAtrSeries(highs, lows, closes, 14);
 
-  const macd = new Array(n);
-  for (let i = 0; i < n; i++) macd[i] = ema12[i] - ema26[i];
-  const sigLine = calcEmaSeries(macd, 9);
-  const hist = new Array(n);
-  for (let i = 0; i < n; i++) hist[i] = macd[i] - sigLine[i];
-
-  const rsiArr = calcRsiSeries(closes, 14);
-
-  const sma20 = new Array(n).fill(0);
-  const sd20 = new Array(n).fill(1);
+  const vwap = new Array(n);
   const avgVol20 = new Array(n).fill(1);
 
-  for (let i = 19; i < n; i++) {
-    let sum = 0;
-    for (let j = i - 19; j <= i; j++) sum += closes[j];
-    const mean = sum / 20;
-    sma20[i] = mean;
-
-    let sqSum = 0;
-    for (let j = i - 19; j <= i; j++) sqSum += (closes[j] - mean) ** 2;
-    sd20[i] = Math.sqrt(sqSum / 20) || 1;
+  for (let i = 0; i < n; i++) {
+    const start = Math.max(0, i - vwapWin + 1);
+    let pvSum = 0;
+    let vSum = 0;
+    for (let j = start; j <= i; j++) {
+      const typical = (highs[j] + lows[j] + closes[j]) / 3;
+      pvSum += typical * volumes[j];
+      vSum += volumes[j];
+    }
+    vwap[i] = vSum > 0 ? pvSum / vSum : closes[i];
 
     if (i >= 20) {
-      let vSum = 0;
-      for (let j = i - 20; j < i; j++) vSum += volumes[j];
-      avgVol20[i] = vSum / 20 || 1;
+      let volSum = 0;
+      for (let j = i - 20; j < i; j++) volSum += volumes[j];
+      avgVol20[i] = volSum / 20 || 1;
     }
   }
 
-  return { closes, volumes, ema9, ema21, hist, rsiArr, sma20, sd20, avgVol20 };
+  return {
+    opens,
+    highs,
+    lows,
+    closes,
+    volumes,
+    takerRatio,
+    ema21,
+    ema50,
+    atr14,
+    vwap,
+    avgVol20,
+  };
 }
 
-function evaluateAt(i, ind) {
+function evaluateAt(i, ind, htfBias = null, deriv = null) {
   const price = ind.closes[i];
-  const zScore = (price - ind.sma20[i]) / ind.sd20[i];
-  const r = ind.rsiArr[i];
-  const mom5 = (price - ind.closes[i - 5]) / ind.closes[i - 5];
-  const volRatio = clamp(ind.volumes[i] / ind.avgVol20[i], 0.5, 2.0);
-  const prevHist = i > 0 ? ind.hist[i - 1] : ind.hist[i];
+  const prevPrice = i > 0 ? ind.closes[i - 1] : price;
+  const v = ind.vwap[i];
+  const prevV = i > 0 ? ind.vwap[i - 1] : v;
+  const atr = ind.atr14[i] || price * 0.005;
 
-  const sTrend = clamp(((ind.ema9[i] - ind.ema21[i]) / ind.ema21[i]) * 120, -1, 1);
-  const sMacd = clamp(
-    ((ind.hist[i] - prevHist) / (price * 0.0015)) * 0.6 + Math.sign(ind.hist[i]) * 0.4,
-    -1,
-    1
-  );
-  const sRsi = clamp((50 - r) / 25, -1, 1);
-  const sBoll = clamp(-zScore / 2.2, -1, 1);
-  const sMom = clamp(mom5 * 45 * (volRatio > 1.1 ? 1.2 : 0.85), -1, 1);
+  const localTrend = clamp(((price - ind.ema50[i]) / ind.ema50[i]) * 45, -1, 1);
+  const sTrend = htfBias !== null ? htfBias : localTrend;
+
+  const vwapDist = (price - v) / atr;
+  const reclaimedUp = prevPrice <= prevV && price > v;
+  const reclaimedDown = prevPrice >= prevV && price < v;
+  let sVwap = clamp(vwapDist * 0.45, -1, 1);
+  if (reclaimedUp) sVwap = clamp(sVwap + 0.55, -1, 1);
+  if (reclaimedDown) sVwap = clamp(sVwap - 0.55, -1, 1);
+
+  const volRatio = clamp(ind.volumes[i] / ind.avgVol20[i], 0.5, 2.2);
+  const takerDelta = (ind.takerRatio[i] - 0.5) * 2;
+  const volBoost = volRatio >= 1.15 ? 1.25 : 0.85;
+  const sFlow = clamp(takerDelta * 2.4 * volBoost, -1, 1);
+
+  let sDeriv = 0;
+  let derivLabel = 'Derivatives (Neutral)';
+  if (deriv && deriv.fundingRate !== null) {
+    const frPct = deriv.fundingRate * 100;
+    if (frPct > 0.025) {
+      sDeriv = clamp(-(frPct - 0.015) * 18, -1, 0);
+      derivLabel = `Funding Crowded Long (${frPct.toFixed(3)}%)`;
+    } else if (frPct < -0.015) {
+      sDeriv = clamp((-frPct - 0.01) * 22, 0, 1);
+      derivLabel = `Funding Squeeze Setup (${frPct.toFixed(3)}%)`;
+    } else {
+      sDeriv = sTrend >= 0 ? 0.25 : -0.25;
+      derivLabel = `Funding Healthy (${frPct.toFixed(3)}%)`;
+    }
+  }
 
   const raw =
-    sTrend * 0.25 +
-    sMacd * 0.25 +
-    sRsi * 0.20 +
-    sBoll * 0.15 +
-    sMom * 0.15;
+    deriv && deriv.fundingRate !== null
+      ? sTrend * 0.35 + sVwap * 0.30 + sFlow * 0.20 + sDeriv * 0.15
+      : sTrend * 0.40 + sVwap * 0.35 + sFlow * 0.25;
 
   const strength = clamp(Math.round(Math.abs(raw) * 12), 1, 10);
 
   let action = 'HOLD / WAIT';
   let direction = 0;
-  if (raw >= 0.15) {
+  if (raw >= 0.16 && sTrend > -0.25) {
     action = strength >= 7 ? 'STRONG BUY' : 'BUY';
     direction = 1;
-  } else if (raw <= -0.15) {
+  } else if (raw <= -0.16 && sTrend < 0.25) {
     action = strength >= 7 ? 'STRONG SELL' : 'SELL';
     direction = -1;
+  }
+
+  const stopDist = atr * 1.5;
+  const plan =
+    direction !== 0
+      ? {
+          entry: price,
+          stopLoss: direction === 1 ? price - stopDist : price + stopDist,
+          tp1: direction === 1 ? price + stopDist * 1.5 : price - stopDist * 1.5,
+          tp2: direction === 1 ? price + stopDist * 3.0 : price - stopDist * 3.0,
+          atr,
+        }
+      : null;
+
+  const factors = [
+    { name: '4H Trend Structure (50 EMA)', score: sTrend },
+    {
+      name: reclaimedUp
+        ? 'VWAP Reclaim (Bullish)'
+        : reclaimedDown
+        ? 'VWAP Rejection (Bearish)'
+        : 'Rolling VWAP Position',
+      score: sVwap,
+    },
+    {
+      name: `Order Flow (${(ind.takerRatio[i] * 100).toFixed(0)}% Buy • ${volRatio.toFixed(1)}x Vol)`,
+      score: sFlow,
+    },
+  ];
+
+  if (deriv && deriv.fundingRate !== null) {
+    factors.push({ name: derivLabel, score: sDeriv });
   }
 
   return {
@@ -137,17 +221,12 @@ function evaluateAt(i, ind) {
     strength,
     action,
     direction,
-    factors: [
-      { name: 'Short Trend (EMA 9/21)', score: sTrend },
-      { name: 'MACD Momentum', score: sMacd },
-      { name: `RSI (${r.toFixed(0)})`, score: sRsi },
-      { name: 'Bollinger Position', score: sBoll },
-      { name: `5-Candle Vol Flow (${volRatio.toFixed(1)}x)`, score: sMom },
-    ],
+    atr,
+    plan,
+    factors,
   };
 }
 
-// Backtests strictly on closed candles (up to length - 2)
 function computeProbability(ind, currentDir, currentStrength, config) {
   const { horizon, warmup } = config;
   const closedEnd = ind.closes.length - 1;
@@ -159,7 +238,7 @@ function computeProbability(ind, currentDir, currentStrength, config) {
   const matches = [];
 
   for (let i = warmup; i < closedEnd - horizon; i++) {
-    const past = evaluateAt(i, ind);
+    const past = evaluateAt(i, ind, null, null);
     if (past.direction === currentDir) {
       const entry = ind.closes[i];
       const exit = ind.closes[i + horizon];
@@ -187,7 +266,6 @@ function computeProbability(ind, currentDir, currentStrength, config) {
   };
 }
 
-// Keeps the currently open live candle as the final element
 async function fetchCandlesWithLive(symbol, interval, totalNeeded) {
   let all = [];
   let endTime;
@@ -210,7 +288,134 @@ async function fetchCandlesWithLive(symbol, interval, totalNeeded) {
   return all;
 }
 
+async function fetch4HTrendBias(symbol) {
+  try {
+    const res = await fetch(
+      `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=4h&limit=80`
+    );
+    if (!res.ok) return null;
+    const rows = await res.json();
+    if (!rows.length) return null;
+    const closes = rows.map(r => Number(r[4]));
+    const ema50 = calcEmaSeries(closes, 50);
+    const last = closes.length - 1;
+    const dist = (closes[last] - ema50[last]) / ema50[last];
+    const slope = (ema50[last] - ema50[last - 3]) / ema50[last - 3];
+    return clamp(dist * 35 + slope * 80, -1, 1);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchDerivativesData(symbol) {
+  try {
+    const [frRes, oiRes] = await Promise.all([
+      fetch(`https://fapi.binance.com/fapi/v1/fundingRate?symbol=${symbol}&limit=1`),
+      fetch(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol}`),
+    ]);
+    let fundingRate = null;
+    let openInterest = null;
+    if (frRes.ok) {
+      const frJson = await frRes.json();
+      if (Array.isArray(frJson) && frJson.length) {
+        fundingRate = Number(frJson[0].fundingRate);
+      }
+    }
+    if (oiRes.ok) {
+      const oiJson = await oiRes.json();
+      if (oiJson?.openInterest) {
+        openInterest = Number(oiJson.openInterest);
+      }
+    }
+    return { fundingRate, openInterest };
+  } catch {
+    return { fundingRate: null, openInterest: null };
+  }
+}
+
+// Evaluates a user's currently held position against live price, ATR, and strategy signals
+function evaluateHeldPosition(pos, currentPrice, signalData) {
+  if (!pos || !currentPrice) return null;
+  const isLong = pos.side === 'LONG';
+  const entry = pos.entry;
+  const atr = signalData?.atr || entry * 0.006;
+  const defaultStopDist = atr * 1.5;
+
+  const stopPrice = pos.stopLoss
+    ? pos.stopLoss
+    : isLong
+    ? entry - defaultStopDist
+    : entry + defaultStopDist;
+
+  const targetPrice = pos.takeProfit
+    ? pos.takeProfit
+    : isLong
+    ? entry + defaultStopDist * 2.5
+    : entry - defaultStopDist * 2.5;
+
+  const pnlDiff = isLong ? currentPrice - entry : entry - currentPrice;
+  const pnlPct = (pnlDiff / entry) * 100;
+  const riskUnit = Math.abs(entry - stopPrice) || defaultStopDist;
+  const rMultiple = pnlDiff / riskUnit;
+
+  const hitStop = isLong ? currentPrice <= stopPrice : currentPrice >= stopPrice;
+  const hitFullTarget = isLong ? currentPrice >= targetPrice : currentPrice <= targetPrice;
+  const strongReversal =
+    (isLong && signalData?.action === 'STRONG SELL') ||
+    (!isLong && signalData?.action === 'STRONG BUY');
+  const mildReversal =
+    (isLong && signalData?.direction === -1) ||
+    (!isLong && signalData?.direction === 1);
+
+  let advice = 'HOLD POSITION';
+  let badgeBg = '#e0f2fe';
+  let badgeColor = '#0369a1';
+  let reason = `Trade is within normal range (${rMultiple >= 0 ? '+' : ''}${rMultiple.toFixed(2)}R). Trail stop at $${fmtPrice(stopPrice)}.`;
+
+  if (hitStop) {
+    advice = 'STOP LOSS HIT — EXIT NOW';
+    badgeBg = '#fee2e2';
+    badgeColor = '#c0362c';
+    reason = `Price breached your stop level ($${fmtPrice(stopPrice)}). Cut the loss to protect capital.`;
+  } else if (hitFullTarget || rMultiple >= 2.5) {
+    advice = 'TAKE FULL PROFIT';
+    badgeBg = '#dcfce7';
+    badgeColor = '#0a7d55';
+    reason = `Target reached (+${rMultiple.toFixed(2)}R / +${pnlPct.toFixed(2)}%). Close position to lock in gains.`;
+  } else if (strongReversal) {
+    advice = 'EXIT POSITION (REVERSAL)';
+    badgeBg = '#fee2e2';
+    badgeColor = '#c0362c';
+    reason = `Market structure flipped to ${signalData.action}. Exit early before stop-loss is hit.`;
+  } else if (rMultiple >= 1.3) {
+    advice = 'TAKE PARTIAL PROFIT (50%)';
+    badgeBg = '#dcfce7';
+    badgeColor = '#0a7d55';
+    reason = `Up +${rMultiple.toFixed(2)}R (+${pnlPct.toFixed(2)}%). Book half now and move Stop-Loss to Entry ($${fmtPrice(entry)}).`;
+  } else if (mildReversal && pnlPct > 0.2) {
+    advice = 'LOCK IN SMALL PROFIT / TIGHTEN SL';
+    badgeBg = '#fef3c7';
+    badgeColor = '#b45309';
+    reason = `Short-term momentum is turning against your ${pos.side}. Move Stop-Loss to breakeven ($${fmtPrice(entry)}).`;
+  }
+
+  return {
+    pnlDiff,
+    pnlPct,
+    rMultiple,
+    stopPrice,
+    targetPrice,
+    advice,
+    badgeBg,
+    badgeColor,
+    reason,
+  };
+}
+
 const colour = n => (n > 0.15 ? '#0a7d55' : n < -0.15 ? '#c0362c' : '#667085');
+
+const fmtPrice = n =>
+  n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function Chips({ items, value, onPick }) {
   return (
@@ -229,7 +434,7 @@ function StrengthMeter({ strength, direction }) {
   return (
     <View style={s.meterWrap}>
       <View style={s.meterHeader}>
-        <Text style={s.meterLabel}>Signal Strength</Text>
+        <Text style={s.meterLabel}>Setup Quality</Text>
         <Text style={[s.meterValue, { color: activeColor }]}>{strength} / 10</Text>
       </View>
       <View style={s.meterBar}>
@@ -375,13 +580,7 @@ function CandlestickModal({ visible, coin, initialFrame, onClose }) {
                 </Text>
               </View>
               <Text style={s.modalPrice}>
-                $
-                {livePrice !== null
-                  ? livePrice.toLocaleString(undefined, {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })
-                  : '---'}
+                ${livePrice !== null ? fmtPrice(livePrice) : '---'}
               </Text>
             </View>
             <Pressable onPress={handleClose} style={s.closeBtn}>
@@ -393,10 +592,10 @@ function CandlestickModal({ visible, coin, initialFrame, onClose }) {
 
           {latest && (
             <View style={s.ohlcRow}>
-              <Text style={s.ohlcText}>O: ${latest.open.toLocaleString()}</Text>
-              <Text style={s.ohlcText}>H: ${latest.high.toLocaleString()}</Text>
-              <Text style={s.ohlcText}>L: ${latest.low.toLocaleString()}</Text>
-              <Text style={s.ohlcText}>C: ${latest.close.toLocaleString()}</Text>
+              <Text style={s.ohlcText}>O: ${fmtPrice(latest.open)}</Text>
+              <Text style={s.ohlcText}>H: ${fmtPrice(latest.high)}</Text>
+              <Text style={s.ohlcText}>L: ${fmtPrice(latest.low)}</Text>
+              <Text style={s.ohlcText}>C: ${fmtPrice(latest.close)}</Text>
             </View>
           )}
 
@@ -451,8 +650,8 @@ function CandlestickModal({ visible, coin, initialFrame, onClose }) {
           </View>
 
           <View style={s.rangeRow}>
-            <Text style={s.muted}>Range Low: ${minPrice.toLocaleString()}</Text>
-            <Text style={s.muted}>Range High: ${maxPrice.toLocaleString()}</Text>
+            <Text style={s.muted}>Range Low: ${fmtPrice(minPrice)}</Text>
+            <Text style={s.muted}>Range High: ${fmtPrice(maxPrice)}</Text>
           </View>
         </View>
       </View>
@@ -462,12 +661,70 @@ function CandlestickModal({ visible, coin, initialFrame, onClose }) {
 
 function Signals() {
   const [coin, setCoin] = useState(COINS[0]);
-  const [frame, setFrame] = useState('1h');
+  const [frame, setFrame] = useState('15m');
   const [data, setData] = useState(null);
   const [ticker, setTicker] = useState(null);
   const [updatedAt, setUpdatedAt] = useState('');
   const [error, setError] = useState('');
   const [chartOpen, setChartOpen] = useState(false);
+
+  // Notification toggle state + anti-spam tracker
+  const [alertsEnabled, setAlertsEnabled] = useState(false);
+  const lastAlertKeyRef = useRef('');
+
+  // Held position state (stored per coin: { BTCUSDT: { side, entry, stopLoss, takeProfit } })
+  const [positions, setPositions] = useState({});
+  const [posFormOpen, setPosFormOpen] = useState(false);
+  const [posSide, setPosSide] = useState('LONG');
+  const [entryInput, setEntryInput] = useState('');
+  const [stopInput, setStopInput] = useState('');
+  const [targetInput, setTargetInput] = useState('');
+
+  // Configure Android high-priority sound/vibration channel on mount
+  useEffect(() => {
+    if (Platform.OS === 'android') {
+      Notifications.setNotificationChannelAsync('strong-signals', {
+        name: 'Strong Buy & Sell Alerts',
+        importance: Notifications.AndroidImportance.HIGH,
+        sound: 'default',
+        vibrationPattern: [0, 250, 250, 250],
+        lightColor: '#17365d',
+      }).catch(() => {});
+    }
+  }, []);
+
+  const toggleAlerts = async () => {
+    if (alertsEnabled) {
+      setAlertsEnabled(false);
+      lastAlertKeyRef.current = '';
+      return;
+    }
+
+    const { status: existing } = await Notifications.getPermissionsAsync();
+    let finalStatus = existing;
+    if (existing !== 'granted') {
+      const { status } = await Notifications.requestPermissionsAsync();
+      finalStatus = status;
+    }
+
+    if (finalStatus !== 'granted') {
+      Alert.alert(
+        'Permission Required',
+        'Enable notifications for Crypto Signals in your phone Settings to receive Strong Buy/Sell alerts.'
+      );
+      return;
+    }
+
+    setAlertsEnabled(true);
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title: 'Strong Signal Alerts Enabled',
+        body: 'You will be notified with sound when a STRONG BUY or STRONG SELL setup triggers.',
+        sound: 'default',
+      },
+      trigger: null,
+    });
+  };
 
   // 1. Fast 3-second real-time spot price & 24h change feed
   useEffect(() => {
@@ -501,28 +758,55 @@ function Signals() {
     };
   }, [coin]);
 
-  // 2. Candle & signal evaluation (refreshes every 10s + on manual tap)
+  // 2. Multi-pillar signal engine + Strong Buy/Sell notification trigger
   const loadSignals = useCallback(async (isMounted = () => true) => {
     const cfg = FRAME_CONFIG[frame];
     try {
-      const rows = await fetchCandlesWithLive(coin, frame, cfg.candles);
-      const closes = rows.map(k => Number(k[4]));
-      const volumes = rows.map(k => Number(k[5]));
+      const [rows, htfBias, deriv] = await Promise.all([
+        fetchCandlesWithLive(coin, frame, cfg.candles),
+        fetch4HTrendBias(coin),
+        fetchDerivativesData(coin),
+      ]);
 
       if (isMounted()) {
-        const ind = precomputeIndicators(closes, volumes);
-        const current = evaluateAt(closes.length - 1, ind);
+        const ind = precomputeSeries(rows, cfg.vwapWin);
+        const current = evaluateAt(ind.closes.length - 1, ind, htfBias, deriv);
         const stats = computeProbability(ind, current.direction, current.strength, cfg);
-        setData({ ...current, ...stats });
+        const nextData = { ...current, ...stats, deriv };
+        setData(nextData);
         setUpdatedAt(new Date().toLocaleTimeString());
         setError('');
+
+        // Fire system notification with sound if alerts are ON and signal is STRONG BUY or STRONG SELL
+        if (
+          alertsEnabled &&
+          (nextData.action === 'STRONG BUY' || nextData.action === 'STRONG SELL')
+        ) {
+          const alertKey = `${coin}-${frame}-${nextData.action}`;
+          if (lastAlertKeyRef.current !== alertKey) {
+            lastAlertKeyRef.current = alertKey;
+            const pairName = coin.replace('USDT', '/USDT');
+            Notifications.scheduleNotificationAsync({
+              content: {
+                title: `${nextData.action} • ${pairName} (${frame})`,
+                body: `Price: $${fmtPrice(nextData.price)} | Stop: $${fmtPrice(
+                  nextData.plan.stopLoss
+                )} | TP1: $${fmtPrice(nextData.plan.tp1)}`,
+                sound: 'default',
+              },
+              trigger: null,
+            }).catch(() => {});
+          }
+        } else if (nextData.direction === 0) {
+          lastAlertKeyRef.current = '';
+        }
       }
     } catch {
       if (isMounted()) {
         setError('Prices could not load. Check your connection.');
       }
     }
-  }, [coin, frame]);
+  }, [coin, frame, alertsEnabled]);
 
   useEffect(() => {
     let live = true;
@@ -538,6 +822,52 @@ function Signals() {
 
   const livePrice = ticker?.price ?? data?.price;
   const changePct = ticker?.changePct;
+  const activePos = positions[coin] || null;
+  const posAdvice = evaluateHeldPosition(activePos, livePrice, data);
+
+  const openPositionEditor = () => {
+    if (activePos) {
+      setPosSide(activePos.side);
+      setEntryInput(String(activePos.entry));
+      setStopInput(activePos.stopLoss ? String(activePos.stopLoss) : '');
+      setTargetInput(activePos.takeProfit ? String(activePos.takeProfit) : '');
+    } else {
+      setPosSide(data?.direction === -1 ? 'SHORT' : 'LONG');
+      setEntryInput(livePrice ? livePrice.toFixed(2) : '');
+      setStopInput('');
+      setTargetInput('');
+    }
+    setPosFormOpen(true);
+  };
+
+  const savePosition = () => {
+    const entryNum = parseFloat(entryInput);
+    if (!entryNum || entryNum <= 0) {
+      Alert.alert('Invalid Entry Price', 'Enter the price at which you opened your trade.');
+      return;
+    }
+    const stopNum = parseFloat(stopInput);
+    const targetNum = parseFloat(targetInput);
+    setPositions(prev => ({
+      ...prev,
+      [coin]: {
+        side: posSide,
+        entry: entryNum,
+        stopLoss: stopNum > 0 ? stopNum : null,
+        takeProfit: targetNum > 0 ? targetNum : null,
+      },
+    }));
+    setPosFormOpen(false);
+  };
+
+  const closeTrackedPosition = () => {
+    setPositions(prev => {
+      const copy = { ...prev };
+      delete copy[coin];
+      return copy;
+    });
+    setPosFormOpen(false);
+  };
 
   return (
     <ScrollView style={s.page} contentContainerStyle={s.pageContent}>
@@ -547,11 +877,29 @@ function Signals() {
       <View style={s.liveBar}>
         <View style={s.liveBadge}>
           <View style={s.liveDot} />
-          <Text style={s.liveText}>LIVE MARKET {updatedAt ? `• ${updatedAt}` : ''}</Text>
+          <Text style={s.liveText}>LIVE {updatedAt ? `• ${updatedAt}` : ''}</Text>
         </View>
-        <Pressable onPress={() => loadSignals()} style={s.refreshBtn}>
-          <Text style={s.refreshText}>↻ Refresh</Text>
-        </Pressable>
+        <View style={{ flexDirection: 'row', gap: 6 }}>
+          <Pressable
+            onPress={toggleAlerts}
+            style={[
+              s.alertBtn,
+              { backgroundColor: alertsEnabled ? '#dcfce7' : '#e2e8f0' },
+            ]}
+          >
+            <Text
+              style={[
+                s.alertBtnText,
+                { color: alertsEnabled ? '#0a7d55' : '#334155' },
+              ]}
+            >
+              {alertsEnabled ? '🔔 Alerts ON' : '🔕 Alerts OFF'}
+            </Text>
+          </Pressable>
+          <Pressable onPress={() => loadSignals()} style={s.refreshBtn}>
+            <Text style={s.refreshText}>↻</Text>
+          </Pressable>
+        </View>
       </View>
 
       {livePrice !== undefined && (
@@ -567,9 +915,7 @@ function Signals() {
               <Text style={s.priceLabel}>
                 {coin.replace('USDT', ' / USDT')} Live Price • Tap for Chart ↗
               </Text>
-              <Text style={s.livePrice}>
-                ${livePrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </Text>
+              <Text style={s.livePrice}>${fmtPrice(livePrice)}</Text>
             </View>
             {changePct !== undefined && (
               <View
@@ -593,9 +939,120 @@ function Signals() {
         </Pressable>
       )}
 
+      {/* Active Held Position Advisor Card */}
+      <View style={[s.card, { paddingVertical: 12 }]}>
+        <View style={s.posHeader}>
+          <Text style={s.posTitle}>My {coin.replace('USDT', '')} Position</Text>
+          <Pressable onPress={openPositionEditor} style={s.posActionBtn}>
+            <Text style={s.posActionText}>
+              {activePos ? 'Edit / Close' : '+ Track Position'}
+            </Text>
+          </Pressable>
+        </View>
+
+        {posFormOpen ? (
+          <View style={{ marginTop: 10 }}>
+            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 8 }}>
+              {['LONG', 'SHORT'].map(side => (
+                <Pressable
+                  key={side}
+                  onPress={() => setPosSide(side)}
+                  style={[
+                    s.sideBtn,
+                    posSide === side && {
+                      backgroundColor: side === 'LONG' ? '#0a7d55' : '#c0362c',
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      fontWeight: '700',
+                      color: posSide === side ? '#fff' : '#334155',
+                    }}
+                  >
+                    {side === 'LONG' ? 'LONG (BUY)' : 'SHORT (SELL)'}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+
+            <TextInput
+              value={entryInput}
+              onChangeText={setEntryInput}
+              placeholder="Entry Price (required, e.g. 50120)"
+              placeholderTextColor="#94a3b8"
+              keyboardType="decimal-pad"
+              style={s.input}
+            />
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+              <TextInput
+                value={stopInput}
+                onChangeText={setStopInput}
+                placeholder="Stop-Loss (optional)"
+                placeholderTextColor="#94a3b8"
+                keyboardType="decimal-pad"
+                style={[s.input, { flex: 1 }]}
+              />
+              <TextInput
+                value={targetInput}
+                onChangeText={setTargetInput}
+                placeholder="Take-Profit (optional)"
+                placeholderTextColor="#94a3b8"
+                keyboardType="decimal-pad"
+                style={[s.input, { flex: 1 }]}
+              />
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+              <Pressable onPress={savePosition} style={s.savePosBtn}>
+                <Text style={{ color: '#fff', fontWeight: '700' }}>Save Position</Text>
+              </Pressable>
+              {activePos && (
+                <Pressable onPress={closeTrackedPosition} style={s.clearPosBtn}>
+                  <Text style={{ color: '#c0362c', fontWeight: '700' }}>Remove</Text>
+                </Pressable>
+              )}
+              <Pressable onPress={() => setPosFormOpen(false)} style={s.cancelPosBtn}>
+                <Text style={{ color: '#475569', fontWeight: '600' }}>Cancel</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : activePos && posAdvice ? (
+          <View style={{ marginTop: 8 }}>
+            <View style={s.posMetaRow}>
+              <Text style={s.posMetaText}>
+                {activePos.side} @ ${fmtPrice(activePos.entry)}
+              </Text>
+              <Text
+                style={{
+                  fontWeight: '800',
+                  fontSize: 13,
+                  color: posAdvice.pnlDiff >= 0 ? '#0a7d55' : '#c0362c',
+                }}
+              >
+                {posAdvice.pnlDiff >= 0 ? '+' : ''}
+                {posAdvice.pnlPct.toFixed(2)}% ({posAdvice.rMultiple >= 0 ? '+' : ''}
+                {posAdvice.rMultiple.toFixed(2)}R)
+              </Text>
+            </View>
+
+            <View style={[s.adviceBanner, { backgroundColor: posAdvice.badgeBg }]}>
+              <Text style={[s.adviceTitle, { color: posAdvice.badgeColor }]}>
+                {posAdvice.advice}
+              </Text>
+              <Text style={s.adviceReason}>{posAdvice.reason}</Text>
+            </View>
+          </View>
+        ) : (
+          <Text style={s.posHint}>
+            Tap "+ Track Position" if you are currently in a trade to get live Take-Profit, Stop-Loss, or Exit alerts.
+          </Text>
+        )}
+      </View>
+
       {!data ? (
         <Text style={s.status}>
-          {error || `Fetching ${FRAME_CONFIG[frame].candles} live candles…`}
+          {error || `Analyzing 4H trend, VWAP & order flow (${FRAME_CONFIG[frame].candles} candles)…`}
         </Text>
       ) : (
         <>
@@ -604,20 +1061,50 @@ function Signals() {
 
             <StrengthMeter strength={data.strength} direction={data.direction} />
 
+            {data.plan && (
+              <View style={s.planBox}>
+                <Text style={s.planTitle}>ATR Risk-Managed Trade Plan (1.5x ATR Stop)</Text>
+                <View style={s.planGrid}>
+                  <View style={s.planCell}>
+                    <Text style={s.planCellLabel}>ENTRY</Text>
+                    <Text style={s.planCellVal}>${fmtPrice(data.plan.entry)}</Text>
+                  </View>
+                  <View style={s.planCell}>
+                    <Text style={s.planCellLabel}>STOP-LOSS</Text>
+                    <Text style={[s.planCellVal, { color: '#c0362c' }]}>
+                      ${fmtPrice(data.plan.stopLoss)}
+                    </Text>
+                  </View>
+                  <View style={s.planCell}>
+                    <Text style={s.planCellLabel}>TP 1 (1.5R)</Text>
+                    <Text style={[s.planCellVal, { color: '#0a7d55' }]}>
+                      ${fmtPrice(data.plan.tp1)}
+                    </Text>
+                  </View>
+                  <View style={s.planCell}>
+                    <Text style={s.planCellLabel}>TP 2 (3.0R)</Text>
+                    <Text style={[s.planCellVal, { color: '#0a7d55' }]}>
+                      ${fmtPrice(data.plan.tp2)}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+            )}
+
             <View style={s.probBox}>
-              <Text style={s.probLabel}>Historical Success Probability</Text>
+              <Text style={s.probLabel}>Historical Setup Win Rate</Text>
               <Text style={s.probValue}>
                 {data.probability !== null ? `${data.probability}%` : 'N/A (Wait)'}
               </Text>
               <Text style={s.probSub}>
                 {data.probability !== null
                   ? `Tested across ${data.totalCandles.toLocaleString()} closed ${frame} candles (${data.samples} matching setups, ${data.horizon}-candle window, net of 0.2% fee)`
-                  : 'Market momentum is mixed; wait for a clearer setup.'}
+                  : '4H trend, VWAP reclaim, and order flow are not aligned yet.'}
               </Text>
             </View>
           </View>
 
-          <Text style={s.sectionTitle}>Live Indicator Breakdown ({frame})</Text>
+          <Text style={s.sectionTitle}>Strategy Pillar Breakdown ({frame})</Text>
           {data.factors.map(f => (
             <View key={f.name} style={s.line}>
               <Text style={s.factorName}>{f.name}</Text>
@@ -629,7 +1116,7 @@ function Signals() {
           ))}
 
           <Text style={s.disclaimer}>
-            Educational tool only. Past win rates do not guarantee future results.
+            Educational tool only. Risk max 1% per trade; past win rates do not guarantee future results.
           </Text>
         </>
       )}
@@ -747,13 +1234,15 @@ const s = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginTop: 6,
-    paddingHorizontal: 4,
+    paddingHorizontal: 2,
   },
   liveBadge: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#16a34a' },
   liveText: { fontSize: 11, fontWeight: '700', color: '#15803d', letterSpacing: 0.4 },
+  alertBtn: { paddingVertical: 4, paddingHorizontal: 10, borderRadius: 6 },
+  alertBtnText: { fontSize: 12, fontWeight: '700' },
   refreshBtn: { paddingVertical: 4, paddingHorizontal: 10, borderRadius: 6, backgroundColor: '#e2e8f0' },
-  refreshText: { fontSize: 12, fontWeight: '600', color: '#1e293b' },
+  refreshText: { fontSize: 12, fontWeight: '700', color: '#1e293b' },
   status: { textAlign: 'center', marginTop: 40, color: '#64748b' },
   card: {
     backgroundColor: '#fff',
@@ -772,6 +1261,71 @@ const s = StyleSheet.create({
   livePrice: { fontSize: 22, fontWeight: '800', color: '#0f172a', marginTop: 2 },
   changePill: { paddingVertical: 4, paddingHorizontal: 10, borderRadius: 8 },
   changeText: { fontSize: 13, fontWeight: '700' },
+  posHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  posTitle: { fontSize: 13, fontWeight: '700', color: '#1e293b' },
+  posActionBtn: {
+    backgroundColor: '#f1f5f9',
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+    borderRadius: 6,
+  },
+  posActionText: { fontSize: 12, fontWeight: '700', color: '#17365d' },
+  posHint: { fontSize: 12, color: '#64748b', marginTop: 6 },
+  sideBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    borderRadius: 8,
+    backgroundColor: '#e2e8f0',
+    alignItems: 'center',
+  },
+  input: {
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 13,
+    color: '#0f172a',
+    backgroundColor: '#f8fafc',
+  },
+  savePosBtn: {
+    flex: 2,
+    backgroundColor: '#17365d',
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  clearPosBtn: {
+    flex: 1,
+    backgroundColor: '#fee2e2',
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  cancelPosBtn: {
+    flex: 1,
+    backgroundColor: '#e2e8f0',
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  posMetaRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  posMetaText: { fontSize: 12, fontWeight: '700', color: '#334155' },
+  adviceBanner: {
+    padding: 10,
+    borderRadius: 10,
+  },
+  adviceTitle: { fontSize: 14, fontWeight: '800' },
+  adviceReason: { fontSize: 12, color: '#334155', marginTop: 2 },
   signal: { fontSize: 32, fontWeight: '800' },
   meterWrap: { marginTop: 14 },
   meterHeader: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
@@ -779,8 +1333,38 @@ const s = StyleSheet.create({
   meterValue: { fontSize: 14, fontWeight: '700' },
   meterBar: { flexDirection: 'row', gap: 4 },
   meterSeg: { flex: 1, height: 8, borderRadius: 4 },
+  planBox: {
+    marginTop: 14,
+    padding: 12,
+    borderRadius: 10,
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  planTitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#475569',
+    textTransform: 'uppercase',
+    marginBottom: 8,
+  },
+  planGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  planCell: {
+    width: '48%',
+    backgroundColor: '#fff',
+    padding: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  planCellLabel: { fontSize: 10, fontWeight: '700', color: '#64748b' },
+  planCellVal: { fontSize: 14, fontWeight: '800', color: '#0f172a', marginTop: 2 },
   probBox: {
-    marginTop: 16,
+    marginTop: 14,
     padding: 12,
     borderRadius: 10,
     backgroundColor: '#f1f5f9',
@@ -796,7 +1380,7 @@ const s = StyleSheet.create({
     borderBottomWidth: 1,
     borderColor: '#e2e8f0',
   },
-  factorName: { color: '#1e293b', fontSize: 14 },
+  factorName: { color: '#1e293b', fontSize: 13, flex: 1, paddingRight: 8 },
   story: { paddingVertical: 12, borderBottomWidth: 1, borderColor: '#e2e8f0' },
   title: { fontSize: 15, fontWeight: '500', color: '#0f172a' },
   muted: { color: '#64748b', fontSize: 12, marginTop: 4 },
