@@ -1,10 +1,12 @@
 // Crypto signals (Expo / React Native, Android + iOS)
 // Educational tool: signals are not financial advice.
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   FlatList,
   Image,
   Linking,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -245,6 +247,219 @@ function StrengthMeter({ strength, direction }) {
   );
 }
 
+function CandlestickModal({ visible, coin, initialFrame, onClose }) {
+  const [chartFrame, setChartFrame] = useState(initialFrame);
+  const [candles, setCandles] = useState([]);
+  const [livePrice, setLivePrice] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const wsRef = useRef(null);
+
+  const stopStream = useCallback(() => {
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+  }, []);
+
+  const startStream = useCallback(
+    async (symbol, interval) => {
+      stopStream();
+      setLoading(true);
+      let active = true;
+
+      try {
+        const res = await fetch(
+          `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=36`
+        );
+        const rows = await res.json();
+        if (active && Array.isArray(rows)) {
+          const parsed = rows.map(k => ({
+            time: k[0],
+            open: Number(k[1]),
+            high: Number(k[2]),
+            low: Number(k[3]),
+            close: Number(k[4]),
+          }));
+          setCandles(parsed);
+          if (parsed.length) {
+            setLivePrice(parsed[parsed.length - 1].close);
+          }
+        }
+      } catch {
+        // Keep previous state on transient network drop
+      } finally {
+        if (active) setLoading(false);
+      }
+
+      const ws = new WebSocket(
+        `wss://stream.binance.com:9443/ws/${symbol.toLowerCase()}@kline_${interval}`
+      );
+      wsRef.current = ws;
+
+      ws.onmessage = event => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (!msg.k) return;
+          const k = msg.k;
+          const next = {
+            time: k.t,
+            open: Number(k.o),
+            high: Number(k.h),
+            low: Number(k.l),
+            close: Number(k.c),
+          };
+          setLivePrice(next.close);
+          setCandles(prev => {
+            if (!prev.length) return [next];
+            const last = prev[prev.length - 1];
+            if (last.time === next.time) {
+              return [...prev.slice(0, -1), next];
+            }
+            return [...prev.slice(1), next];
+          });
+        } catch {
+          // Ignore malformed frames
+        }
+      };
+
+      return () => {
+        active = false;
+      };
+    },
+    [stopStream]
+  );
+
+  useEffect(() => {
+    if (visible) {
+      setChartFrame(initialFrame);
+      startStream(coin, initialFrame);
+    } else {
+      stopStream();
+    }
+    return () => stopStream();
+  }, [visible, coin, initialFrame, startStream, stopStream]);
+
+  const handleFramePick = tf => {
+    setChartFrame(tf);
+    startStream(coin, tf);
+  };
+
+  const handleClose = () => {
+    stopStream();
+    onClose();
+  };
+
+  const highs = candles.map(c => c.high);
+  const lows = candles.map(c => c.low);
+  const maxPrice = highs.length ? Math.max(...highs) : 1;
+  const minPrice = lows.length ? Math.min(...lows) : 0;
+  const range = maxPrice - minPrice || 1;
+  const chartHeight = 230;
+  const latest = candles[candles.length - 1];
+
+  const liveLineBottom =
+    livePrice !== null
+      ? clamp(((livePrice - minPrice) / range) * chartHeight, 0, chartHeight)
+      : null;
+
+  return (
+    <Modal visible={visible} animationType="slide" transparent onRequestClose={handleClose}>
+      <View style={s.modalBackdrop}>
+        <View style={s.modalSheet}>
+          <View style={s.modalHeader}>
+            <View>
+              <View style={s.liveBadge}>
+                <View style={s.liveDot} />
+                <Text style={s.liveText}>
+                  REAL-TIME CHART • {coin.replace('USDT', ' / USDT')}
+                </Text>
+              </View>
+              <Text style={s.modalPrice}>
+                $
+                {livePrice !== null
+                  ? livePrice.toLocaleString(undefined, {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })
+                  : '---'}
+              </Text>
+            </View>
+            <Pressable onPress={handleClose} style={s.closeBtn}>
+              <Text style={s.closeBtnText}>Close</Text>
+            </Pressable>
+          </View>
+
+          <Chips items={FRAMES} value={chartFrame} onPick={handleFramePick} />
+
+          {latest && (
+            <View style={s.ohlcRow}>
+              <Text style={s.ohlcText}>O: ${latest.open.toLocaleString()}</Text>
+              <Text style={s.ohlcText}>H: ${latest.high.toLocaleString()}</Text>
+              <Text style={s.ohlcText}>L: ${latest.low.toLocaleString()}</Text>
+              <Text style={s.ohlcText}>C: ${latest.close.toLocaleString()}</Text>
+            </View>
+          )}
+
+          <View style={[s.chartBox, { height: chartHeight + 24 }]}>
+            {loading && !candles.length ? (
+              <ActivityIndicator size="large" color="#17365d" />
+            ) : (
+              <View style={[s.chartInner, { height: chartHeight }]}>
+                {liveLineBottom !== null && (
+                  <View style={[s.liveLine, { bottom: liveLineBottom }]} />
+                )}
+
+                {candles.map((c, idx) => {
+                  const isUp = c.close >= c.open;
+                  const barColor = isUp ? '#0a7d55' : '#c0362c';
+
+                  const wickBottom = ((c.low - minPrice) / range) * chartHeight;
+                  const wickHeight = Math.max(((c.high - c.low) / range) * chartHeight, 2);
+
+                  const bodyLow = Math.min(c.open, c.close);
+                  const bodyHigh = Math.max(c.open, c.close);
+                  const bodyBottom = ((bodyLow - minPrice) / range) * chartHeight;
+                  const bodyHeight = Math.max(((bodyHigh - bodyLow) / range) * chartHeight, 3);
+
+                  return (
+                    <View key={c.time || idx} style={[s.candleCol, { height: chartHeight }]}>
+                      <View
+                        style={[
+                          s.wick,
+                          {
+                            bottom: wickBottom,
+                            height: wickHeight,
+                            backgroundColor: barColor,
+                          },
+                        ]}
+                      />
+                      <View
+                        style={[
+                          s.body,
+                          {
+                            bottom: bodyBottom,
+                            height: bodyHeight,
+                            backgroundColor: barColor,
+                          },
+                        ]}
+                      />
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </View>
+
+          <View style={s.rangeRow}>
+            <Text style={s.muted}>Range Low: ${minPrice.toLocaleString()}</Text>
+            <Text style={s.muted}>Range High: ${maxPrice.toLocaleString()}</Text>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 function Signals() {
   const [coin, setCoin] = useState(COINS[0]);
   const [frame, setFrame] = useState('1h');
@@ -252,6 +467,7 @@ function Signals() {
   const [ticker, setTicker] = useState(null);
   const [updatedAt, setUpdatedAt] = useState('');
   const [error, setError] = useState('');
+  const [chartOpen, setChartOpen] = useState(false);
 
   // 1. Fast 3-second real-time spot price & 24h change feed
   useEffect(() => {
@@ -339,10 +555,18 @@ function Signals() {
       </View>
 
       {livePrice !== undefined && (
-        <View style={[s.card, { paddingVertical: 12 }]}>
+        <Pressable
+          onPress={() => setChartOpen(true)}
+          style={({ pressed }) => [
+            s.card,
+            { paddingVertical: 12, opacity: pressed ? 0.85 : 1 },
+          ]}
+        >
           <View style={s.priceRow}>
             <View>
-              <Text style={s.priceLabel}>{coin.replace('USDT', ' / USDT')} Live Price</Text>
+              <Text style={s.priceLabel}>
+                {coin.replace('USDT', ' / USDT')} Live Price • Tap for Chart ↗
+              </Text>
               <Text style={s.livePrice}>
                 ${livePrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </Text>
@@ -366,7 +590,7 @@ function Signals() {
               </View>
             )}
           </View>
-        </View>
+        </Pressable>
       )}
 
       {!data ? (
@@ -409,6 +633,13 @@ function Signals() {
           </Text>
         </>
       )}
+
+      <CandlestickModal
+        visible={chartOpen}
+        coin={coin}
+        initialFrame={frame}
+        onClose={() => setChartOpen(false)}
+      />
     </ScrollView>
   );
 }
@@ -570,4 +801,82 @@ const s = StyleSheet.create({
   title: { fontSize: 15, fontWeight: '500', color: '#0f172a' },
   muted: { color: '#64748b', fontSize: 12, marginTop: 4 },
   disclaimer: { color: '#64748b', fontSize: 12, marginTop: 16, textAlign: 'center' },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.6)',
+    justifyContent: 'flex-end',
+  },
+  modalSheet: {
+    backgroundColor: '#fff',
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    padding: 18,
+    paddingBottom: 28,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  modalPrice: { fontSize: 24, fontWeight: '800', color: '#0f172a', marginTop: 2 },
+  closeBtn: {
+    backgroundColor: '#e2e8f0',
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    borderRadius: 8,
+  },
+  closeBtnText: { fontSize: 13, fontWeight: '700', color: '#1e293b' },
+  ohlcRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    backgroundColor: '#f1f5f9',
+    borderRadius: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    marginTop: 4,
+    marginBottom: 10,
+  },
+  ohlcText: { fontSize: 11, fontWeight: '600', color: '#334155' },
+  chartBox: {
+    backgroundColor: '#f8fafc',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    padding: 12,
+    justifyContent: 'center',
+  },
+  chartInner: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
+  },
+  liveLine: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    borderBottomWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: '#17365d',
+    zIndex: 1,
+  },
+  candleCol: {
+    flex: 1,
+    alignItems: 'center',
+    zIndex: 2,
+  },
+  wick: {
+    position: 'absolute',
+    width: 1.5,
+  },
+  body: {
+    position: 'absolute',
+    width: 5.5,
+    borderRadius: 1,
+  },
+  rangeRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: 6,
+  },
 });
