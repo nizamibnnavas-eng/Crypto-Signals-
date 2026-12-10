@@ -1,5 +1,5 @@
 // Crypto signals (Expo / React Native, Android + iOS)
-// Strategy: Trend-Aligned VWAP Reclaim + Derivatives Filter + ATR Risk Plan + Active Position Advisor
+// Strategy: Trend-Aligned VWAP Reclaim + Order-Flow Volume Gate + Derivatives Filter + ATR Plan
 // Educational tool only: signals are not financial advice.
 import * as Notifications from 'expo-notifications';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -75,6 +75,8 @@ function precomputeSeries(rows, vwapWin) {
   const lows = new Array(n);
   const closes = new Array(n);
   const volumes = new Array(n);
+  const buyVolumes = new Array(n);
+  const sellVolumes = new Array(n);
   const takerRatio = new Array(n);
 
   for (let i = 0; i < n; i++) {
@@ -84,8 +86,10 @@ function precomputeSeries(rows, vwapWin) {
     lows[i] = Number(r[3]);
     closes[i] = Number(r[4]);
     volumes[i] = Number(r[5]);
-    const takerBuyVol = Number(r[9]);
-    takerRatio[i] = volumes[i] > 0 ? takerBuyVol / volumes[i] : 0.5;
+    const takerBuy = Number(r[9]);
+    buyVolumes[i] = takerBuy;
+    sellVolumes[i] = Math.max(0, volumes[i] - takerBuy);
+    takerRatio[i] = volumes[i] > 0 ? takerBuy / volumes[i] : 0.5;
   }
 
   const ema21 = calcEmaSeries(closes, 21);
@@ -119,6 +123,8 @@ function precomputeSeries(rows, vwapWin) {
     lows,
     closes,
     volumes,
+    buyVolumes,
+    sellVolumes,
     takerRatio,
     ema21,
     ema50,
@@ -135,9 +141,11 @@ function evaluateAt(i, ind, htfBias = null, deriv = null) {
   const prevV = i > 0 ? ind.vwap[i - 1] : v;
   const atr = ind.atr14[i] || price * 0.005;
 
+  // 1. Trend Structure (4H bias when live, or local 50-EMA alignment during historical backtest)
   const localTrend = clamp(((price - ind.ema50[i]) / ind.ema50[i]) * 45, -1, 1);
   const sTrend = htfBias !== null ? htfBias : localTrend;
 
+  // 2. Rolling VWAP Position & Reclaim Trigger
   const vwapDist = (price - v) / atr;
   const reclaimedUp = prevPrice <= prevV && price > v;
   const reclaimedDown = prevPrice >= prevV && price < v;
@@ -145,11 +153,23 @@ function evaluateAt(i, ind, htfBias = null, deriv = null) {
   if (reclaimedUp) sVwap = clamp(sVwap + 0.55, -1, 1);
   if (reclaimedDown) sVwap = clamp(sVwap - 0.55, -1, 1);
 
-  const volRatio = clamp(ind.volumes[i] / ind.avgVol20[i], 0.5, 2.2);
-  const takerDelta = (ind.takerRatio[i] - 0.5) * 2;
-  const volBoost = volRatio >= 1.15 ? 1.25 : 0.85;
-  const sFlow = clamp(takerDelta * 2.4 * volBoost, -1, 1);
+  // 3. Order Flow & Relative Volume Comparison
+  // Combine current bar + previous bar for smoother order-flow comparison on live ticking candles
+  const prevVol = i > 0 ? ind.volumes[i - 1] : ind.volumes[i];
+  const prevBuy = i > 0 ? ind.buyVolumes[i - 1] : ind.buyVolumes[i];
+  const blendedVol = ind.volumes[i] * 0.65 + prevVol * 0.35;
+  const volRatio = clamp(blendedVol / ind.avgVol20[i], 0.2, 3.0);
 
+  const twoBarTotal = ind.volumes[i] + prevVol;
+  const twoBarBuyRatio =
+    twoBarTotal > 0 ? (ind.buyVolumes[i] + prevBuy) / twoBarTotal : ind.takerRatio[i];
+  const takerDelta = (twoBarBuyRatio - 0.5) * 2; // -1 to +1
+
+  // Volume multiplier penalizes quiet volume (< 0.85x) and boosts high participation (>= 1.15x)
+  const volWeight = volRatio >= 1.25 ? 1.35 : volRatio >= 1.0 ? 1.05 : 0.6;
+  const sFlow = clamp(takerDelta * 2.5 * volWeight, -1, 1);
+
+  // 4. Derivatives Crowd Filter
   let sDeriv = 0;
   let derivLabel = 'Derivatives (Neutral)';
   if (deriv && deriv.fundingRate !== null) {
@@ -168,18 +188,33 @@ function evaluateAt(i, ind, htfBias = null, deriv = null) {
 
   const raw =
     deriv && deriv.fundingRate !== null
-      ? sTrend * 0.35 + sVwap * 0.30 + sFlow * 0.20 + sDeriv * 0.15
-      : sTrend * 0.40 + sVwap * 0.35 + sFlow * 0.25;
+      ? sTrend * 0.32 + sVwap * 0.28 + sFlow * 0.25 + sDeriv * 0.15
+      : sTrend * 0.36 + sVwap * 0.32 + sFlow * 0.32;
 
-  const strength = clamp(Math.round(Math.abs(raw) * 12), 1, 10);
+  // Dampen overall signal strength if relative volume is below average
+  const volDampener = volRatio < 0.85 ? 0.72 : 1.0;
+  const strength = clamp(Math.round(Math.abs(raw) * 12 * volDampener), 1, 10);
+
+  // Order-Flow Volume Gate: STRONG signals require >= 1.0x volume AND directional taker agreement
+  const hasVolumeConfirmation = volRatio >= 1.0;
+  const buyFlowAligned = twoBarBuyRatio >= 0.51;
+  const sellFlowAligned = twoBarBuyRatio <= 0.49;
 
   let action = 'HOLD / WAIT';
   let direction = 0;
   if (raw >= 0.16 && sTrend > -0.25) {
-    action = strength >= 7 ? 'STRONG BUY' : 'BUY';
+    if (strength >= 7 && hasVolumeConfirmation && buyFlowAligned) {
+      action = 'STRONG BUY';
+    } else {
+      action = 'BUY';
+    }
     direction = 1;
   } else if (raw <= -0.16 && sTrend < 0.25) {
-    action = strength >= 7 ? 'STRONG SELL' : 'SELL';
+    if (strength >= 7 && hasVolumeConfirmation && sellFlowAligned) {
+      action = 'STRONG SELL';
+    } else {
+      action = 'SELL';
+    }
     direction = -1;
   }
 
@@ -195,6 +230,17 @@ function evaluateAt(i, ind, htfBias = null, deriv = null) {
         }
       : null;
 
+  const netDeltaCoins = ind.buyVolumes[i] - ind.sellVolumes[i];
+  const orderFlow = {
+    volRatio,
+    buyPct: Math.round(twoBarBuyRatio * 100),
+    sellPct: 100 - Math.round(twoBarBuyRatio * 100),
+    currentVol: ind.volumes[i],
+    avgVol: ind.avgVol20[i],
+    netDeltaUsd: netDeltaCoins * price,
+    confirmed: hasVolumeConfirmation,
+  };
+
   const factors = [
     { name: '4H Trend Structure (50 EMA)', score: sTrend },
     {
@@ -206,7 +252,7 @@ function evaluateAt(i, ind, htfBias = null, deriv = null) {
       score: sVwap,
     },
     {
-      name: `Order Flow (${(ind.takerRatio[i] * 100).toFixed(0)}% Buy • ${volRatio.toFixed(1)}x Vol)`,
+      name: `Order Flow (${orderFlow.buyPct}% Buy • ${volRatio.toFixed(2)}x Vol)`,
       score: sFlow,
     },
   ];
@@ -223,18 +269,21 @@ function evaluateAt(i, ind, htfBias = null, deriv = null) {
     direction,
     atr,
     plan,
+    orderFlow,
     factors,
   };
 }
 
-function computeProbability(ind, currentDir, currentStrength, config) {
+// Backtests strictly on closed candles, comparing setups under matching volume conditions
+function computeProbability(ind, currentDir, currentStrength, currentVolRatio, config) {
   const { horizon, warmup } = config;
   const closedEnd = ind.closes.length - 1;
   if (currentDir === 0) {
-    return { probability: null, samples: 0, horizon, totalCandles: closedEnd };
+    return { probability: null, samples: 0, horizon, totalCandles: closedEnd, volMatched: false };
   }
 
   const fee = 0.002;
+  const isHighVol = currentVolRatio >= 1.0;
   const matches = [];
 
   for (let i = warmup; i < closedEnd - horizon; i++) {
@@ -246,15 +295,28 @@ function computeProbability(ind, currentDir, currentStrength, config) {
         currentDir === 1
           ? (exit - entry) / entry - fee
           : (entry - exit) / entry - fee;
-      matches.push({ strength: past.strength, win: netReturn > 0 });
+      matches.push({
+        strength: past.strength,
+        highVol: past.orderFlow.volRatio >= 1.0,
+        win: netReturn > 0,
+      });
     }
   }
 
-  const similar = matches.filter(m => m.strength >= Math.max(4, currentStrength - 1));
-  const pool = similar.length >= 12 ? similar : matches;
+  // Compare against historical setups with similar volume & strength first
+  const volAndStrengthPool = matches.filter(
+    m => m.highVol === isHighVol && m.strength >= Math.max(4, currentStrength - 1)
+  );
+  const volOnlyPool = matches.filter(m => m.highVol === isHighVol);
+  const pool =
+    volAndStrengthPool.length >= 12
+      ? volAndStrengthPool
+      : volOnlyPool.length >= 12
+      ? volOnlyPool
+      : matches;
 
   if (!pool.length) {
-    return { probability: 50, samples: 0, horizon, totalCandles: closedEnd };
+    return { probability: 50, samples: 0, horizon, totalCandles: closedEnd, volMatched: false };
   }
 
   const wins = pool.filter(m => m.win).length;
@@ -263,6 +325,7 @@ function computeProbability(ind, currentDir, currentStrength, config) {
     samples: pool.length,
     horizon,
     totalCandles: closedEnd,
+    volMatched: volOnlyPool.length >= 12,
   };
 }
 
@@ -333,7 +396,6 @@ async function fetchDerivativesData(symbol) {
   }
 }
 
-// Evaluates a user's currently held position against live price, ATR, and strategy signals
 function evaluateHeldPosition(pos, currentPrice, signalData) {
   if (!pos || !currentPrice) return null;
   const isLong = pos.side === 'LONG';
@@ -386,7 +448,7 @@ function evaluateHeldPosition(pos, currentPrice, signalData) {
     advice = 'EXIT POSITION (REVERSAL)';
     badgeBg = '#fee2e2';
     badgeColor = '#c0362c';
-    reason = `Market structure flipped to ${signalData.action}. Exit early before stop-loss is hit.`;
+    reason = `High-volume market structure flipped to ${signalData.action}. Exit early before stop-loss is hit.`;
   } else if (rMultiple >= 1.3) {
     advice = 'TAKE PARTIAL PROFIT (50%)';
     badgeBg = '#dcfce7';
@@ -396,7 +458,7 @@ function evaluateHeldPosition(pos, currentPrice, signalData) {
     advice = 'LOCK IN SMALL PROFIT / TIGHTEN SL';
     badgeBg = '#fef3c7';
     badgeColor = '#b45309';
-    reason = `Short-term momentum is turning against your ${pos.side}. Move Stop-Loss to breakeven ($${fmtPrice(entry)}).`;
+    reason = `Order flow is turning against your ${pos.side}. Move Stop-Loss to breakeven ($${fmtPrice(entry)}).`;
   }
 
   return {
@@ -416,6 +478,14 @@ const colour = n => (n > 0.15 ? '#0a7d55' : n < -0.15 ? '#c0362c' : '#667085');
 
 const fmtPrice = n =>
   n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+const fmtCompactUsd = n => {
+  const abs = Math.abs(n);
+  const sign = n >= 0 ? '+' : '-';
+  if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(1)}K`;
+  return `${sign}$${abs.toFixed(0)}`;
+};
 
 function Chips({ items, value, onPick }) {
   return (
@@ -668,11 +738,9 @@ function Signals() {
   const [error, setError] = useState('');
   const [chartOpen, setChartOpen] = useState(false);
 
-  // Notification toggle state + anti-spam tracker
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const lastAlertKeyRef = useRef('');
 
-  // Held position state (stored per coin: { BTCUSDT: { side, entry, stopLoss, takeProfit } })
   const [positions, setPositions] = useState({});
   const [posFormOpen, setPosFormOpen] = useState(false);
   const [posSide, setPosSide] = useState('LONG');
@@ -680,7 +748,6 @@ function Signals() {
   const [stopInput, setStopInput] = useState('');
   const [targetInput, setTargetInput] = useState('');
 
-  // Configure Android high-priority sound/vibration channel on mount
   useEffect(() => {
     if (Platform.OS === 'android') {
       Notifications.setNotificationChannelAsync('strong-signals', {
@@ -719,14 +786,13 @@ function Signals() {
     await Notifications.scheduleNotificationAsync({
       content: {
         title: 'Strong Signal Alerts Enabled',
-        body: 'You will be notified with sound when a STRONG BUY or STRONG SELL setup triggers.',
+        body: 'You will be notified with sound when a high-volume STRONG BUY or STRONG SELL triggers.',
         sound: 'default',
       },
       trigger: null,
     });
   };
 
-  // 1. Fast 3-second real-time spot price & 24h change feed
   useEffect(() => {
     let live = true;
     setTicker(null);
@@ -758,7 +824,6 @@ function Signals() {
     };
   }, [coin]);
 
-  // 2. Multi-pillar signal engine + Strong Buy/Sell notification trigger
   const loadSignals = useCallback(async (isMounted = () => true) => {
     const cfg = FRAME_CONFIG[frame];
     try {
@@ -771,13 +836,18 @@ function Signals() {
       if (isMounted()) {
         const ind = precomputeSeries(rows, cfg.vwapWin);
         const current = evaluateAt(ind.closes.length - 1, ind, htfBias, deriv);
-        const stats = computeProbability(ind, current.direction, current.strength, cfg);
+        const stats = computeProbability(
+          ind,
+          current.direction,
+          current.strength,
+          current.orderFlow.volRatio,
+          cfg
+        );
         const nextData = { ...current, ...stats, deriv };
         setData(nextData);
         setUpdatedAt(new Date().toLocaleTimeString());
         setError('');
 
-        // Fire system notification with sound if alerts are ON and signal is STRONG BUY or STRONG SELL
         if (
           alertsEnabled &&
           (nextData.action === 'STRONG BUY' || nextData.action === 'STRONG SELL')
@@ -789,9 +859,9 @@ function Signals() {
             Notifications.scheduleNotificationAsync({
               content: {
                 title: `${nextData.action} • ${pairName} (${frame})`,
-                body: `Price: $${fmtPrice(nextData.price)} | Stop: $${fmtPrice(
-                  nextData.plan.stopLoss
-                )} | TP1: $${fmtPrice(nextData.plan.tp1)}`,
+                body: `Price: $${fmtPrice(nextData.price)} | Vol: ${nextData.orderFlow.volRatio.toFixed(
+                  2
+                )}x | TP1: $${fmtPrice(nextData.plan.tp1)}`,
                 sound: 'default',
               },
               trigger: null,
@@ -1057,9 +1127,70 @@ function Signals() {
       ) : (
         <>
           <View style={s.card}>
-            <Text style={[s.signal, { color: colour(data.raw) }]}>{data.action}</Text>
+            <View style={s.signalTopRow}>
+              <Text style={[s.signal, { color: colour(data.raw) }]}>{data.action}</Text>
+              <View
+                style={[
+                  s.volBadge,
+                  { backgroundColor: data.orderFlow.confirmed ? '#dcfce7' : '#fef3c7' },
+                ]}
+              >
+                <Text
+                  style={[
+                    s.volBadgeText,
+                    { color: data.orderFlow.confirmed ? '#0a7d55' : '#b45309' },
+                  ]}
+                >
+                  {data.orderFlow.confirmed
+                    ? `✓ Vol ${data.orderFlow.volRatio.toFixed(2)}x`
+                    : `⚠ Low Vol ${data.orderFlow.volRatio.toFixed(2)}x`}
+                </Text>
+              </View>
+            </View>
 
             <StrengthMeter strength={data.strength} direction={data.direction} />
+
+            {/* Live Order-Flow Volume Comparison Box */}
+            <View style={s.flowBox}>
+              <View style={s.flowHeader}>
+                <Text style={s.flowTitle}>Order-Flow Volume Comparison</Text>
+                <Text
+                  style={[
+                    s.flowDelta,
+                    { color: data.orderFlow.netDeltaUsd >= 0 ? '#0a7d55' : '#c0362c' },
+                  ]}
+                >
+                  Delta {fmtCompactUsd(data.orderFlow.netDeltaUsd)}
+                </Text>
+              </View>
+
+              <View style={s.flowBarTrack}>
+                <View
+                  style={[
+                    s.flowBarBuy,
+                    { flex: Math.max(data.orderFlow.buyPct, 5) },
+                  ]}
+                />
+                <View
+                  style={[
+                    s.flowBarSell,
+                    { flex: Math.max(data.orderFlow.sellPct, 5) },
+                  ]}
+                />
+              </View>
+
+              <View style={s.flowLabelsRow}>
+                <Text style={s.flowBuyLabel}>
+                  Taker Buy: {data.orderFlow.buyPct}%
+                </Text>
+                <Text style={s.flowVolRatio}>
+                  {data.orderFlow.volRatio.toFixed(2)}x Avg Vol
+                </Text>
+                <Text style={s.flowSellLabel}>
+                  Taker Sell: {data.orderFlow.sellPct}%
+                </Text>
+              </View>
+            </View>
 
             {data.plan && (
               <View style={s.planBox}>
@@ -1092,7 +1223,9 @@ function Signals() {
             )}
 
             <View style={s.probBox}>
-              <Text style={s.probLabel}>Historical Setup Win Rate</Text>
+              <Text style={s.probLabel}>
+                {data.volMatched ? 'Volume-Matched Setup Win Rate' : 'Historical Setup Win Rate'}
+              </Text>
               <Text style={s.probValue}>
                 {data.probability !== null ? `${data.probability}%` : 'N/A (Wait)'}
               </Text>
@@ -1326,15 +1459,74 @@ const s = StyleSheet.create({
   },
   adviceTitle: { fontSize: 14, fontWeight: '800' },
   adviceReason: { fontSize: 12, color: '#334155', marginTop: 2 },
-  signal: { fontSize: 32, fontWeight: '800' },
+  signalTopRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    gap: 8,
+  },
+  signal: { fontSize: 30, fontWeight: '800' },
+  volBadge: {
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    borderRadius: 8,
+  },
+  volBadgeText: { fontSize: 11, fontWeight: '700' },
   meterWrap: { marginTop: 14 },
   meterHeader: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 },
   meterLabel: { fontSize: 13, fontWeight: '600', color: '#334155' },
   meterValue: { fontSize: 14, fontWeight: '700' },
   meterBar: { flexDirection: 'row', gap: 4 },
   meterSeg: { flex: 1, height: 8, borderRadius: 4 },
-  planBox: {
+  flowBox: {
     marginTop: 14,
+    padding: 12,
+    borderRadius: 10,
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  flowHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  flowTitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#475569',
+    textTransform: 'uppercase',
+  },
+  flowDelta: { fontSize: 12, fontWeight: '800' },
+  flowBarTrack: {
+    flexDirection: 'row',
+    height: 10,
+    borderRadius: 5,
+    overflow: 'hidden',
+    gap: 2,
+  },
+  flowBarBuy: {
+    backgroundColor: '#0a7d55',
+    borderTopLeftRadius: 5,
+    borderBottomLeftRadius: 5,
+  },
+  flowBarSell: {
+    backgroundColor: '#c0362c',
+    borderTopRightRadius: 5,
+    borderBottomRightRadius: 5,
+  },
+  flowLabelsRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 6,
+  },
+  flowBuyLabel: { fontSize: 11, fontWeight: '700', color: '#0a7d55' },
+  flowVolRatio: { fontSize: 11, fontWeight: '700', color: '#334155' },
+  flowSellLabel: { fontSize: 11, fontWeight: '700', color: '#c0362c' },
+  planBox: {
+    marginTop: 12,
     padding: 12,
     borderRadius: 10,
     backgroundColor: '#f8fafc',
@@ -1364,7 +1556,7 @@ const s = StyleSheet.create({
   planCellLabel: { fontSize: 10, fontWeight: '700', color: '#64748b' },
   planCellVal: { fontSize: 14, fontWeight: '800', color: '#0f172a', marginTop: 2 },
   probBox: {
-    marginTop: 14,
+    marginTop: 12,
     padding: 12,
     borderRadius: 10,
     backgroundColor: '#f1f5f9',
