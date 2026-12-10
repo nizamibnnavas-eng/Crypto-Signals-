@@ -5,18 +5,8 @@
     "owner": "kpnissams-team",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./logo.png",
-    "splash": {
-      "image": "./logo.png",
-      "resizeMode": "contain",
-      "backgroundColor": "#17365d"
-    },
     "android": {
-      "package": "com.nizam.cryptosignals",
-      "adaptiveIcon": {
-        "foregroundImage": "./logo.png",
-        "backgroundColor": "#17365d"
-      }
+      "package": "com.nizam.cryptosignals"
     },
     "plugins": [
       [
@@ -26,7 +16,8 @@
             "kotlinVersion": "1.9.25"
           }
         }
-      ]
+      ],
+      "expo-notifications"
     ],
     "extra": {
       "eas": {
