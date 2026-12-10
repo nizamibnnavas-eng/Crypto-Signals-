@@ -5,8 +5,13 @@
     "owner": "kpnissams-team",
     "version": "1.0.0",
     "orientation": "portrait",
+    "icon": "./logo.png",
     "android": {
-      "package": "com.nizam.cryptosignals"
+      "package": "com.nizam.cryptosignals",
+      "adaptiveIcon": {
+        "foregroundImage": "./logo.png",
+        "backgroundColor": "#17365d"
+      }
     },
     "plugins": [
       [
